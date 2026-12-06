@@ -9,6 +9,7 @@ struct MotorSysdepTags :
 	LibcLog,
 	Exit,
 	TcbSet,
+	AllocateThreadKeys,
 	FutexTid,
 	FutexWait,
 	FutexWake,

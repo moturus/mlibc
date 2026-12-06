@@ -107,6 +107,8 @@ struct Kill {};
 
 // int sys_tcb_set(void *pointer);
 struct TcbSet {};
+// Allocate key storage for a thread created outside libc. Called under the key mutex.
+struct AllocateThreadKeys {};
 
 #if MLIBC_BUILDING_RTLD
 // int sys_vm_readahead(void *pointer, size_t size);

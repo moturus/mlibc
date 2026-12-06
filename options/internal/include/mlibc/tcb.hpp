@@ -133,6 +133,10 @@ struct Tcb {
 
 	CleanupHandlerList cleanupHandlers;
 	int isJoinable;
+#ifdef __motor__
+	// Called under the key mutex when a late store needs another destructor pass.
+	void (*rearmKeyDestructors)(Tcb *) = nullptr;
+#endif
 
 	struct LocalKey {
 		void *value;

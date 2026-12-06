@@ -5,6 +5,7 @@
 #include <bits/threads.h>
 
 extern "C" void __mlibc_do_cancel();
+struct Tcb;
 
 namespace mlibc {
 
@@ -43,6 +44,9 @@ int thread_key_create(__mlibc_uintptr *out, void (*destructor)(void *));
 int thread_key_delete(__mlibc_uintptr key);
 void *thread_key_get(__mlibc_uintptr key);
 int thread_key_set(__mlibc_uintptr key, const void *value);
+// Runs the destructors of the thread's key values, in at most the given number
+// of rounds; a round that runs none ends them. Returns the rounds it used.
+size_t thread_key_destructors(Tcb *tcb, size_t rounds = __MLIBC_THREAD_DESTRUCTOR_ITERATIONS);
 
 // Calling this functionally inserts a cancellation point.
 // Before you insert a cancellation point into a function, consider a few things:

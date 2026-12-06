@@ -25,6 +25,7 @@
 
 struct __mlibc_spawnattr;
 struct __mlibc_spawn_file_actions;
+struct Tcb;
 
 namespace mlibc {
 
@@ -55,6 +56,7 @@ SYSDEP_FUNC(VmMap, void *hint, size_t size, int prot, int flags, int fd, off_t o
 SYSDEP_FUNC(VmUnmap, void *pointer, size_t size);
 SYSDEP_FUNC(VmProtect, void *pointer, size_t size, int prot);
 SYSDEP_FUNC(TcbSet, void *pointer);
+SYSDEP_FUNC(AllocateThreadKeys, Tcb *tcb);
 #if defined(__riscv)
 SYSDEP_FUNC(RiscvHwprobe, struct riscv_hwprobe *pairs, size_t pair_count, size_t cpusetsize, cpu_set_t *cpus, unsigned int flags);
 #endif

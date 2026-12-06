@@ -299,7 +299,9 @@ void    moto_rt_thread_yield(void);
 
 /* provided for the compiler, not for direct use:
  *   void *__emutls_get_address(void *control);
- *   int __cxa_thread_atexit(void (*dtor)(void *), void *obj, void *dso); */
+ *   int __cxa_thread_atexit(void (*dtor)(void *), void *obj, void *dso);
+ * and for libc (the end of a thread, after every destructor on it):
+ *   void __moto_rt_thread_libc(int (*hook)(void *), void *arg); */
 
 #ifdef __cplusplus
 }

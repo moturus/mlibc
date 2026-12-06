@@ -5,6 +5,12 @@ This Rust crate is part of mlibc's Motor OS port. It builds
 crates, and supplies `moto_rt.h`. It also owns emulated TLS and C++
 thread-local destructor registration. No Motor OS source checkout is needed.
 
+Emulated TLS, and libc's state on threads that libc did not create, last until
+every destructor on the thread has run. This uses the VDSO's last key
+(`LAST_KEY_SLOT` in `rt.vdso/src/rt_tls.rs`). On a VDSO without it the state
+goes in the destructor rounds after the first, so a later destructor can find
+it gone.
+
 The shim also owns native C-library child handles. Spawn supports cwd, PATH
 lookup, stdio redirection and parent pipe descriptors. Wait supports specific
 children, any C-library child and nonblocking probes, with one reap per child

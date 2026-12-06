@@ -16,6 +16,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+// The runtime shim (moto-rt-cabi) calls hook(arg) when every destructor on the
+// calling thread is done, and again after another turn of the others for as
+// long as the hook returns nonzero. The thread's emulated TLS goes after that.
+extern "C" void __moto_rt_thread_libc(int (*hook)(void *), void *arg);
+
 namespace {
 
 struct MotorThreadCookie {
@@ -27,22 +32,25 @@ struct MotorThreadCookie {
 	int tid; // 0 = not yet published (futex word)
 };
 
-// VDSO TLS key holding the current thread's exit jmp_buf. Lazily created,
-// lock-free: losers of the creation race destroy their key.
-size_t exit_key_plus1 = 0; // 0 = uninitialized; key = value - 1
-
-size_t exit_key() {
-	size_t cur = __atomic_load_n(&exit_key_plus1, __ATOMIC_ACQUIRE);
+// A VDSO TLS key, lazily created, lock-free: losers of the creation race
+// destroy their key. The slot holds the key plus one; 0 = not created yet.
+size_t lazy_key(size_t *slot_plus1, void (*dtor)(void *)) {
+	size_t cur = __atomic_load_n(slot_plus1, __ATOMIC_ACQUIRE);
 	if (cur)
 		return cur - 1;
-	size_t key = moto_rt_tls_create(nullptr);
+	size_t key = moto_rt_tls_create(dtor);
 	size_t expected = 0;
-	if (__atomic_compare_exchange_n(&exit_key_plus1, &expected, key + 1, false,
+	if (__atomic_compare_exchange_n(slot_plus1, &expected, key + 1, false,
 	                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
 		return key;
 	moto_rt_tls_destroy(key); // lost the race
 	return expected - 1;
 }
+
+// VDSO TLS key holding the current thread's exit jmp_buf.
+size_t exit_key_plus1 = 0;
+
+size_t exit_key() { return lazy_key(&exit_key_plus1, nullptr); }
 
 // The child-side entry, per the managarm reference (x86_64/thread.cpp).
 void enter_thread(void *entry, void *user_arg, Tcb *tcb) {
@@ -179,19 +187,99 @@ int Sysdeps<ThreadJoin>::operator()(uint64_t handle) {
 // VDSO allocator — __rtld_allocateTcb()'s allocator takes locks that read
 // get_current_tcb()->tid, which would recurse into this hook.
 //
-// The TCB is intentionally leaked: it must outlive every mlibc call on the
-// thread, including TLS destructors the VDSO runs at thread exit, and
-// foreign threads are few (worker pools sized to CPU count).
+// The TCB and the thread's key values last for as long as anything can run on
+// the thread: end_lazy_tcb() is the runtime shim's last call there, after the
+// thread's C++ thread_local destructors and every other destructor the
+// runtime knows of. The key destructors are among those, taking turns with
+// the rest (run_lazy_keys).
+
+using LocalKeys = frg::array<Tcb::LocalKey, PTHREAD_KEYS_MAX>;
+
+namespace {
+
+struct LazyTcb : Tcb {
+	// Rounds of key destructors the thread has left, as pthread_exit() would
+	// give it; here other destructors get turns between them.
+	size_t keyRounds = __MLIBC_THREAD_DESTRUCTOR_ITERATIONS;
+	// Set by the first call of run_lazy_keys(), which only waits.
+	bool keysWaited = false;
+};
+
+size_t run_key_rounds(LazyTcb *lazy) {
+	size_t used = thread_key_destructors(lazy, lazy->keyRounds);
+	lazy->keyRounds -= used;
+	return used;
+}
+
+void run_lazy_keys(void *arg);
+
+// VDSO TLS key of a thread's key destructors: one of the thread's ordinary
+// exit destructors. Its value is the thread's TCB.
+size_t keys_key_plus1 = 0;
+
+size_t keys_key() { return lazy_key(&keys_key_plus1, run_lazy_keys); }
+
+void arm_lazy_keys(Tcb *tcb) {
+	tcb->rearmKeyDestructors = nullptr;
+	moto_rt_tls_set(keys_key(), tcb);
+}
+
+void run_lazy_keys(void *arg) {
+	auto *lazy = static_cast<LazyTcb *>(static_cast<Tcb *>(arg));
+	if (!lazy->keysWaited) {
+		// The destructors that the thread already has go first, C++
+		// thread_local ones among them: they find its key values in place.
+		lazy->keysWaited = true;
+		moto_rt_tls_set(keys_key(), arg);
+		return;
+	}
+	// Once the current work is drained, a later setspecific can wake this
+	// ordinary destructor without making it poll an empty table every round.
+	run_key_rounds(lazy);
+	if (lazy->keyRounds)
+		lazy->rearmKeyDestructors = arm_lazy_keys;
+}
+
+int end_lazy_tcb(void *arg) {
+	auto *lazy = static_cast<LazyTcb *>(arg);
+	// Values set since the last round of key destructors.
+	if (run_key_rounds(lazy))
+		return 1; // what they scheduled runs first, with the key values in place
+
+	if (auto *keys = lazy->localKeys) {
+		// run_lazy_keys() has no turn left when this is the thread's last
+		// call. A VDSO that knows no such call makes it among the others.
+		moto_rt_tls_set(keys_key(), nullptr);
+		moto_rt_dealloc(keys, sizeof(LocalKeys), alignof(LocalKeys));
+	}
+	moto_rt_tcb_set(nullptr);
+	moto_rt_dealloc(lazy, sizeof(LazyTcb), alignof(LazyTcb));
+	return 0;
+}
+
+} // namespace
+
+int Sysdeps<AllocateThreadKeys>::operator()(Tcb *tcb) {
+	void *storage = moto_rt_alloc(sizeof(LocalKeys), alignof(LocalKeys));
+	if (!storage)
+		return ENOMEM;
+	tcb->localKeys = new (storage) LocalKeys{}; // released by end_lazy_tcb()
+	moto_rt_tls_set(keys_key(), tcb);
+	return 0;
+}
+
 extern "C" uintptr_t __mlibc_motor_lazy_tcb() {
-	void *mem = moto_rt_alloc_zeroed(sizeof(Tcb), alignof(Tcb));
+	void *mem = moto_rt_alloc_zeroed(sizeof(LazyTcb), alignof(LazyTcb));
 	__ensure(mem);
-	auto tcb = new (mem) Tcb{};
+	auto lazy = new (mem) LazyTcb{};
+	Tcb *tcb = lazy;
 	tcb->selfPointer = tcb;
 	tcb->tid = (int)(uint32_t)moto_rt_tid();
 	tcb->isJoinable = false; // nothing pthread_joins a foreign thread
 	__atomic_store_n(&tcb->cancelBits, tcbCancelEnableBit, __ATOMIC_RELAXED);
 	if (mlibc::sysdep<TcbSet>(tcb))
 		__ensure(!"sys_tcb_set() failed");
+	__moto_rt_thread_libc(end_lazy_tcb, lazy);
 	return reinterpret_cast<uintptr_t>(tcb);
 }
 

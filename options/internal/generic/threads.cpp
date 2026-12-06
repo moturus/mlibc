@@ -194,20 +194,7 @@ __attribute__ ((__noreturn__)) void thread_exit(thread_exit_return ret_val) {
 		frg::destruct(getAllocator(), hand);
 	}
 
-	for (size_t j = 0; j < __MLIBC_THREAD_DESTRUCTOR_ITERATIONS; j++) {
-		for (size_t i = 0; i < PTHREAD_KEYS_MAX; i++) {
-			if (auto v = thread_key_get(i)) {
-				key_mutex_.lock();
-				auto dtor = key_globals_[i].dtor;
-				key_mutex_.unlock();
-
-				if (dtor) {
-					dtor(v);
-					(*self->localKeys)[i].value = nullptr;
-				}
-			}
-		}
-	}
+	thread_key_destructors(self);
 
 	self->returnValue = ret_val;
 
@@ -561,11 +548,44 @@ int thread_key_delete(__mlibc_uintptr key) {
 	return 0;
 }
 
+size_t thread_key_destructors(Tcb *self, size_t rounds) {
+	if (!self->localKeys)
+		return 0;
+
+	size_t used = 0;
+	while (used < rounds) {
+		bool called = false;
+		for (size_t i = 0; i < PTHREAD_KEYS_MAX; ++i) {
+			auto &slot = (*self->localKeys)[i];
+			if (!slot.value)
+				continue;
+
+			void (*dtor)(void *);
+			{
+				auto guard = frg::guard(&key_mutex_);
+				const auto &key = key_globals_[i];
+				if (!key.in_use || key.generation != slot.generation || !key.dtor)
+					continue;
+				dtor = key.dtor;
+			}
+			// A destructor may install a new value for the next round.
+			void *value = slot.value;
+			slot.value = nullptr;
+			dtor(value);
+			called = true;
+		}
+		if (!called)
+			break;
+		++used;
+	}
+	return used;
+}
+
 void *thread_key_get(__mlibc_uintptr key) {
 	auto self = mlibc::get_current_tcb();
 	auto g = frg::guard(&key_mutex_);
 
-	if (key >= PTHREAD_KEYS_MAX || !key_globals_[key].in_use)
+	if (key >= PTHREAD_KEYS_MAX || !key_globals_[key].in_use || !self->localKeys)
 		return nullptr;
 
 	if (key_globals_[key].generation > (*self->localKeys)[key].generation) {
@@ -583,8 +603,21 @@ int thread_key_set(__mlibc_uintptr key, const void *value) {
 	if (key >= PTHREAD_KEYS_MAX || !key_globals_[key].in_use)
 		return EINVAL;
 
+	if constexpr (IsImplemented<AllocateThreadKeys>) {
+		if (!self->localKeys) {
+			if (!value)
+				return 0;
+			if (int e = sysdep<AllocateThreadKeys>(self); e)
+				return e;
+		}
+	}
+
 	(*self->localKeys)[key].value = const_cast<void *>(value);
 	(*self->localKeys)[key].generation = key_globals_[key].generation;
+#ifdef __motor__
+	if (self->rearmKeyDestructors && value && key_globals_[key].dtor)
+		self->rearmKeyDestructors(self);
+#endif
 
 	return 0;
 }
