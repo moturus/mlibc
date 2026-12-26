@@ -61,8 +61,10 @@ fn str_arg<'a>(p: *const u8, len: usize) -> Result<&'a str, i64> {
 
 /// MUST be the first moto_rt_* call in the process (fills in the VDSO vtable).
 #[unsafe(no_mangle)]
-pub extern "C" fn moto_rt_start() {
-    moto_rt::init();
+pub unsafe extern "C" fn moto_rt_start() {
+    // SAFETY: crt1 calls this at single-threaded entry with the loader's
+    // VDSO mapping in place, before using any runtime resources.
+    unsafe { moto_rt::init() };
 }
 
 #[unsafe(no_mangle)]
@@ -94,7 +96,7 @@ pub extern "C" fn moto_rt_num_cpus() -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn moto_rt_tid() -> u64 {
-    moto_sys::UserThreadControlBlock::get().self_tid
+    moto_sys::UserThreadControlBlock::this_thread_tid()
 }
 
 /// Builds a NULL-terminated char** block (pointers first, then the string
@@ -803,19 +805,27 @@ pub extern "C" fn moto_rt_tls_destroy(key: usize) {
 
 // ---- the libc TCB slot (UTCB.libc_tcb, fs:0x58; needs kernel_version >= 2) -----
 
-#[unsafe(no_mangle)]
-pub extern "C" fn moto_rt_tcb_set(val: *mut u8) {
-    let utcb = moto_sys::UserThreadControlBlock::get_mut();
+fn libc_tcb_slot() -> *mut u64 {
+    let utcb = moto_sys::UserThreadControlBlock::raw_ptr();
+    // SAFETY: The kernel fixes the version at thread creation. Project only
+    // the libc slot, since the kernel can still update other UTCB fields.
     assert!(
-        utcb.kernel_version >= 2,
+        unsafe { (*utcb).kernel_version } >= 2,
         "kernel lacks UTCB.libc_tcb (need kernel_version >= 2)"
     );
-    utcb.libc_tcb = val as usize as u64;
+    unsafe { &raw mut (*utcb).libc_tcb }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn moto_rt_tcb_set(val: *mut u8) {
+    // SAFETY: Only the calling thread owns this slot after startup.
+    unsafe { libc_tcb_slot().write(val as u64) };
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn moto_rt_tcb_get() -> *mut u8 {
-    moto_sys::UserThreadControlBlock::get().libc_tcb as usize as *mut u8
+    // SAFETY: The slot is zeroed at thread creation and owned by this thread.
+    unsafe { libc_tcb_slot().read() as *mut u8 }
 }
 
 // ---- threads ---------------------------------------------------------------------

@@ -15,7 +15,7 @@ test = false
 [dependencies]
 # The libc feature supplies weak runtime symbols; mlibc's strong definitions win.
 moto-rt = { version = "0.17.9", features = ["libc"] }
-moto-sys = "0.3.2"
+moto-sys = "0.5"
 
 [profile.dev]
 panic = "abort"
